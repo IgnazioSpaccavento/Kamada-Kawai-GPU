@@ -1,0 +1,5 @@
+/build/
+/build-proxy/
+*.o
+*.png
+*.json
