@@ -216,8 +216,8 @@ void kamadaKawaiGpu(const Graph& g, const std::vector<int>& dist, std::vector<do
 	scaleLayout(g, x, y);
 }
 
-double kkStress(const Graph& g, const std::vector<int>& dist, const std::vector<double>& x,
-		const std::vector<double>& y) {
+static double kkStressGpu(const Graph& g, const std::vector<int>& dist, const std::vector<double>& x,
+	const std::vector<double>& y) {
 	const int n = g.n;
 	const double L = computeL(g, dist);
 	double stress = 0.0;

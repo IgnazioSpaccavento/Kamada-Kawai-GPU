@@ -18,4 +18,5 @@ void kamadaKawaiGpu(const Graph& g, const std::vector<int>& dist, std::vector<do
 // l_ij = L*d_ij and k_ij = K/d_ij^2. Lower is better. Use it to compare the
 // quality of an accelerated layout against this reference.
 double kkStress(const Graph& g, const std::vector<int>& dist, const std::vector<double>& x,
-		const std::vector<double>& y);
+	const std::vector<double>& y);
+// Note: GPU-local helpers are implemented in `kk_gpu.cu` and are internal to that translation unit.
