@@ -57,6 +57,7 @@ inline Dpair parDers(int v, int n, const std::vector<double>& x, const std::vect
 
 inline double norm(const Dpair& p) { return std::sqrt(p.x * p.x + p.y * p.y); }
 
+//This function assigns random but deterministic (because the seed is fixed) to all the nodes, but insize the square [0, n] x [0, n]
 void seedPositions(int n, std::vector<double>& x, std::vector<double>& y) {
 	x.assign(n, 0.0);
 	y.assign(n, 0.0);
@@ -113,8 +114,7 @@ void scaleLayout(const Graph& g, std::vector<double>& x, std::vector<double>& y)
 
 } // namespace
 
-void kamadaKawai(const Graph& g, const std::vector<int>& dist, std::vector<double>& x,
-		std::vector<double>& y) {
+void kamadaKawai(const Graph& g, const std::vector<int>& dist, std::vector<double>& x, std::vector<double>& y) {
 	const int n = g.n;
 	seedPositions(n, x, y);
 	if (n <= 1) {
@@ -125,6 +125,7 @@ void kamadaKawai(const Graph& g, const std::vector<int>& dist, std::vector<doubl
 	std::vector<Dpair> partial(n);
 	double delta_m = 0.0;
 	int best_m = 0;
+
 	for (int v = 0; v < n; ++v) {
 		partial[v] = parDers(v, n, x, y, dist, L);
 		const double dv = norm(partial[v]);
@@ -140,6 +141,8 @@ void kamadaKawai(const Graph& g, const std::vector<int>& dist, std::vector<doubl
 		for (int v = 0; v < n; ++v) {
 			pPartials[v] = parDer(v, best_m, n, x, y, dist, L);
 		}
+
+		//Hessiana
 		double dxx = 0, dxy = 0, dyx = 0, dyy = 0;
 		for (int v = 0; v < n; ++v) {
 			if (v == best_m) {
@@ -160,15 +163,20 @@ void kamadaKawai(const Graph& g, const std::vector<int>& dist, std::vector<doubl
 			dyx += k * l * xd * yd / dd3;
 			dyy += k * (1 - l * xd * xd / dd3);
 		}
+
+		//Resolve the Newton's system (with Cramer rule)
 		const double dE_dx = partial[best_m].x;
 		const double dE_dy = partial[best_m].y;
 		const double denom1 = dxx * dyy - dxy * dyx;
 		const double denom2 = dyx * dxy - dxx * dyy;
 		const double delta_x = (denom1 != 0.0) ? (dxy * dE_dy - dyy * dE_dx) / denom1 : 0.0;
 		const double delta_y = (denom2 != 0.0) ? (dxx * dE_dy - dyx * dE_dx) / denom2 : 0.0;
+
+		//Move best_m
 		x[best_m] += delta_x;
 		y[best_m] += delta_y;
 
+		//Calculate the gradient
 		partial[best_m] = parDers(best_m, n, x, y, dist, L);
 		delta_m = norm(partial[best_m]);
 

@@ -15,7 +15,7 @@ struct Graph {
 	// Node i's neighbours are colIdx[rowStart[i] .. rowStart[i+1]).
 	std::vector<int> rowStart;
 	std::vector<int> colIdx;
-	bool madeConnected = false;                   // true if bridge edges were added
+	bool madeConnected = false;                   // true if bridge edges were added from the original graph to build the APSP
 
 	long long numOriginalEdges() const { return (long long)edges.size(); }
 };
