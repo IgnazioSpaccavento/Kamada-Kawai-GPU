@@ -4,6 +4,8 @@
 #include <cmath>
 #include <random>
 
+#define BLOCKSIZE 256
+
 // ===========================================================================
 //              STUDENT TASK — GPU Kamada-Kawai (phase 2)
 // ===========================================================================
@@ -38,10 +40,15 @@ struct Dpair {
 	double x = 0.0, y = 0.0;
 };
 
+struct Cand{
+	double val;
+	int idx;
+};
+
 // Contribution of vertex u to the first partial derivatives (dE/dx_m, dE/dy_m)
 // of vertex m.
-inline Dpair parDer(int m, int u, int n, const std::vector<double>& x,
-		const std::vector<double>& y, const std::vector<int>& dist, double L) {
+__host__ __device__ Dpair parDer(int m, int u, int n, const double *x,
+		const double *y, const int *dist, double L) {
 	if (m == u) {
 		return {};
 	}
@@ -60,8 +67,8 @@ inline Dpair parDer(int m, int u, int n, const std::vector<double>& x,
 	return r;
 }
 
-inline Dpair parDers(int v, int n, const std::vector<double>& x, const std::vector<double>& y,
-		const std::vector<int>& dist, double L) {
+__host__ __device__ Dpair parDers(int v, int n, const double *x, const double *y,
+		const int *dist, double L) {
 	Dpair res;
 	for (int u = 0; u < n; ++u) {
 		const Dpair p = parDer(v, u, n, x, y, dist, L);
@@ -130,6 +137,100 @@ void scaleLayout(const Graph& g, std::vector<double>& x, std::vector<double>& y)
 
 } // namespace
 
+__global__ void computeAllGradients_gpu(Dpair *d_partial, int n, int *d_dist, double *d_x, double *d_y, const double L){
+
+	int i = threadIdx.x + blockIdx.x * blockDim.x;
+
+	if(i >= n)
+		return;
+
+	d_partial[i] = parDers(i, n, d_x, d_y, d_dist, L);
+
+}
+
+__global__ void hessian_gpu(double *d_H, const int *d_dist, const double *d_x, const double *d_y, Dpair *d_pPartial, const int best_m, const int n, const double L){
+	
+	int tid = threadIdx.x;
+	int v = tid + blockIdx.x * blockDim.x;
+	__shared__ double3 s[BLOCKSIZE];
+
+	double3 h = make_double3(0.0, 0.0, 0.0);
+	if (v < n) {
+		Dpair p;
+		if (v != best_m) {
+			const double xd = d_x[best_m] - d_x[v];
+			const double yd = d_y[best_m] - d_y[v];
+			double dd = std::sqrt(xd * xd + yd * yd);
+			if (dd < EPS) {
+				dd = EPS;
+			}
+			const double dd3 = dd * dd * dd;
+			const double d_mv = (double)d_dist[(size_t)best_m * n + v];
+			const double k = K / (d_mv * d_mv);
+			const double l = L * d_mv;
+
+			h.x = k * (1 - l * yd * yd / dd3);
+			h.y = k * l * xd * yd / dd3;
+			h.z = k * (1 - l * xd * xd / dd3);
+
+			p = parDer(v, best_m, n, d_x, d_y, d_dist, L);
+		}
+		d_pPartial[v] = p;
+	}
+
+	s[tid] = h;
+
+	for (int half = BLOCKSIZE / 2; half > 0; half /= 2) {
+		__syncthreads();
+		if (tid < half) {
+			s[tid].x += s[tid + half].x;
+			s[tid].y += s[tid + half].y;
+			s[tid].z += s[tid + half].z;
+		}
+	}
+
+	if (tid == 0) {
+		atomicAdd(&d_H[0], s[0].x);
+		atomicAdd(&d_H[1], s[0].y);
+		atomicAdd(&d_H[2], s[0].z);
+	}
+	
+}
+
+__global__ void newMax_gpu(Dpair *d_partial, Cand *d_newBest_m, const int old_p, const Dpair *d_pPartial,
+						const double *d_x, const double *d_y, const int *d_dist, const double L, const int n){
+
+	int tid = threadIdx.x;
+	int v = tid + blockIdx.x * blockDim.x;
+
+	__shared__ Cand s[BLOCKSIZE];
+
+	//I thread fuori range non escono: scrivono -1, che non vince mai il massimo
+	s[tid].val = -1.0;
+	s[tid].idx = -1;
+
+	if (v < n) {
+		const Dpair after = parDer(v, old_p, n, d_x, d_y, d_dist, L);
+
+		d_partial[v].x += after.x - d_pPartial[v].x;
+		d_partial[v].y += after.y - d_pPartial[v].y;
+
+		s[tid].val = std::sqrt(d_partial[v].x * d_partial[v].x + d_partial[v].y * d_partial[v].y);
+		s[tid].idx = v;
+	}
+
+	for(int half = BLOCKSIZE/2; half > 0; half /=2){
+		__syncthreads();
+		if(tid < half && s[tid + half].val > s[tid].val){
+			s[tid].val = s[tid + half].val;
+			s[tid].idx = s[tid + half].idx;
+		}
+	}
+
+	if (tid == 0)
+		d_newBest_m[blockIdx.x] = s[0];
+
+}
 
 void kamadaKawaiGpu(const Graph& g, const std::vector<int>& dist, std::vector<double>& x, std::vector<double>& y) {
 	
@@ -141,12 +242,30 @@ void kamadaKawaiGpu(const Graph& g, const std::vector<int>& dist, std::vector<do
 	const double L = computeL(g, dist);
 
 	std::vector<Dpair> partial(n);
+
 	double delta_m = 0.0;
 	int best_m = 0;
 
-	//TODO: Eliminerei questo for con un kernel 
+	Dpair *d_partial;
+	cudaMalloc(&d_partial, n * sizeof(Dpair));
+
+	int *d_dist;
+	cudaMalloc(&d_dist, (size_t)n * n * sizeof(int));
+	
+	double *d_x, *d_y;
+	cudaMalloc(&d_x, n * sizeof(double));
+	cudaMalloc(&d_y, n * sizeof(double));
+
+	cudaMemcpy(d_dist, dist.data(), (size_t)n * n * sizeof(int), cudaMemcpyHostToDevice);
+	cudaMemcpy(d_x, x.data(), n * sizeof(double), cudaMemcpyHostToDevice);
+	cudaMemcpy(d_y, y.data(), n * sizeof(double), cudaMemcpyHostToDevice);
+	
+	int gridSize = (n + BLOCKSIZE - 1) / BLOCKSIZE;
+	computeAllGradients_gpu<<<gridSize, BLOCKSIZE>>>(d_partial, n, d_dist, d_x, d_y, L);
+
+	cudaMemcpy(partial.data(), d_partial, n * sizeof(Dpair), cudaMemcpyDeviceToHost);
+
 	for (int v = 0; v < n; ++v) {
-		partial[v] = parDers(v, n, x, y, dist, L);
 		const double dv = norm(partial[v]);
 		if (dv > delta_m) {
 			delta_m = dv;
@@ -155,34 +274,28 @@ void kamadaKawaiGpu(const Graph& g, const std::vector<int>& dist, std::vector<do
 	}
 
 	int globalIt = G_IT_BASE + G_IT_FACTOR * n;
-	std::vector<Dpair> pPartials(n);
-	while (globalIt-- > 0 && delta_m >= TOL) {
-		for (int v = 0; v < n; ++v) {
-			pPartials[v] = parDer(v, best_m, n, x, y, dist, L);
-		}
 
-		//TODO: Eliminei questo con un kernel
-		//Hessiana
-		double dxx = 0, dxy = 0, dyx = 0, dyy = 0;
-		for (int v = 0; v < n; ++v) {
-			if (v == best_m) {
-				continue;
-			}
-			const double xd = x[best_m] - x[v];
-			const double yd = y[best_m] - y[v];
-			double dd = std::sqrt(xd * xd + yd * yd);
-			if (dd < EPS) {
-				dd = EPS;
-			}
-			const double dd3 = dd * dd * dd;
-			const double d_mv = (double)dist[(size_t)best_m * n + v];
-			const double k = K / (d_mv * d_mv);
-			const double l = L * d_mv;
-			dxx += k * (1 - l * yd * yd / dd3);
-			dxy += k * l * xd * yd / dd3;
-			dyx += k * l * xd * yd / dd3;
-			dyy += k * (1 - l * xd * xd / dd3);
-		}
+	Dpair *d_pPartial;
+
+	cudaMalloc(&d_pPartial, n * sizeof(Dpair));
+
+	double *d_H;
+	cudaMalloc(&d_H, 3 * sizeof(double));
+
+	//Un candidato (massimo, indice) per ogni blocco
+	Cand *d_newBest_m;
+	cudaMalloc(&d_newBest_m, gridSize * sizeof(Cand));
+	std::vector<Cand> candidate(gridSize);
+
+	while (globalIt-- > 0 && delta_m >= TOL) {
+
+		//Hessiana + parDer pPartial
+		cudaMemset(d_H, 0, 3 * sizeof(double));
+		hessian_gpu<<<gridSize, BLOCKSIZE>>>(d_H, d_dist, d_x, d_y, d_pPartial, best_m, n, L);
+
+		double H[3];
+		cudaMemcpy(H, d_H, 3 * sizeof(double), cudaMemcpyDeviceToHost);
+		const double dxx = H[0], dxy = H[1], dyx = H[1], dyy = H[2];
 
 		//Resolve the Newton's system (with Cramer rule)
 		const double dE_dx = partial[best_m].x;
@@ -195,47 +308,37 @@ void kamadaKawaiGpu(const Graph& g, const std::vector<int>& dist, std::vector<do
 		//Move best_m
 		x[best_m] += delta_x;
 		y[best_m] += delta_y;
+		cudaMemcpy(d_x + best_m, &x[best_m], sizeof(double), cudaMemcpyHostToDevice);
+		cudaMemcpy(d_y + best_m, &y[best_m], sizeof(double), cudaMemcpyHostToDevice);
 
 		//Calculate the gradient
-		partial[best_m] = parDers(best_m, n, x, y, dist, L);
+		partial[best_m] = parDers(best_m, n, x.data(), y.data(), dist.data(), L);
 		delta_m = norm(partial[best_m]);
+		cudaMemcpy(d_partial + best_m, &partial[best_m], sizeof(Dpair), cudaMemcpyHostToDevice);
 
-		//TODO: Parallelizzerei questo con uno stripe, quindi facedno eseguire a ogni thread più cicli in modo tale che ogni thread abbia un massimo e poi trovo il massimo dei massimi
 		const int old_p = best_m;
-		for (int v = 0; v < n; ++v) {
-			const Dpair after = parDer(v, old_p, n, x, y, dist, L);
-			partial[v].x += after.x - pPartials[v].x;
-			partial[v].y += after.y - pPartials[v].y;
-			const double d = norm(partial[v]);
-			if (d > delta_m) {
-				delta_m = d;
-				best_m = v;
+
+		newMax_gpu<<<gridSize, BLOCKSIZE>>>(d_partial, d_newBest_m, old_p, d_pPartial, d_x, d_y, d_dist, L, n);
+		cudaMemcpy(candidate.data(), d_newBest_m, gridSize * sizeof(Cand), cudaMemcpyDeviceToHost);
+
+		for(Cand c : candidate){
+			if(c.val > delta_m){
+				best_m = c.idx;
+				delta_m = c.val;
 			}
 		}
+
+		cudaMemcpy(&partial[best_m], d_partial + best_m, sizeof(Dpair), cudaMemcpyDeviceToHost);
+
 	}
+
+	cudaFree(d_x);
+	cudaFree(d_y);
+	cudaFree(d_partial);
+	cudaFree(d_dist);
+	cudaFree(d_H);
+	cudaFree(d_pPartial);
+	cudaFree(d_newBest_m);
+
 	scaleLayout(g, x, y);
 }
-
-double kkStress(const Graph& g, const std::vector<int>& dist, const std::vector<double>& x,
-		const std::vector<double>& y) {
-	const int n = g.n;
-	const double L = computeL(g, dist);
-	double stress = 0.0;
-	for (int i = 0; i < n; ++i) {
-		for (int j = i + 1; j < n; ++j) {
-			const double d = (double)dist[(size_t)i * n + j];
-			if (d <= 0) {
-				continue;
-			}
-			const double dx = x[i] - x[j];
-			const double dy = y[i] - y[j];
-			const double dij = std::sqrt(dx * dx + dy * dy);
-			const double lij = L * d;
-			const double kij = K / (d * d);
-			const double diff = dij - lij;
-			stress += kij * diff * diff;
-		}
-	}
-	return stress;
-}
-
