@@ -1,7 +1,9 @@
 #include "kk.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <random>
 
 #define BLOCKSIZE 256
@@ -45,8 +47,6 @@ struct Cand{
 	int idx;
 };
 
-// Contribution of vertex u to the first partial derivatives (dE/dx_m, dE/dy_m)
-// of vertex m.
 __host__ __device__ Dpair parDer(int m, int u, int n, const double *x,
 		const double *y, const int *dist, double L) {
 	if (m == u) {
@@ -149,7 +149,7 @@ __global__ void computeAllGradients_gpu(Dpair *d_partial, int n, int *d_dist, do
 }
 
 __global__ void hessian_gpu(double *d_H, const int *d_dist, const double *d_x, const double *d_y, Dpair *d_pPartial, const int best_m, const int n, const double L){
-	
+
 	int tid = threadIdx.x;
 	int v = tid + blockIdx.x * blockDim.x;
 	__shared__ double3 s[BLOCKSIZE];
@@ -194,7 +194,7 @@ __global__ void hessian_gpu(double *d_H, const int *d_dist, const double *d_x, c
 		atomicAdd(&d_H[1], s[0].y);
 		atomicAdd(&d_H[2], s[0].z);
 	}
-	
+
 }
 
 __global__ void newMax_gpu(Dpair *d_partial, Cand *d_newBest_m, const int old_p, const Dpair *d_pPartial,
@@ -205,7 +205,7 @@ __global__ void newMax_gpu(Dpair *d_partial, Cand *d_newBest_m, const int old_p,
 
 	__shared__ Cand s[BLOCKSIZE];
 
-	//I thread fuori range non escono: scrivono -1, che non vince mai il massimo
+	// -1 can never win: norms are always >= 0
 	s[tid].val = -1.0;
 	s[tid].idx = -1;
 
@@ -232,8 +232,8 @@ __global__ void newMax_gpu(Dpair *d_partial, Cand *d_newBest_m, const int old_p,
 
 }
 
-void kamadaKawaiGpu(const Graph& g, const std::vector<int>& dist, std::vector<double>& x, std::vector<double>& y) {
-	
+void kamadaKawaiGpu(const Graph& g, const std::vector<int>& dist, std::vector<double>& x, std::vector<double>& y, bool timing) {
+
 	const int n = g.n;
 	seedPositions(n, x, y);
 	if (n <= 1) {
@@ -251,19 +251,61 @@ void kamadaKawaiGpu(const Graph& g, const std::vector<int>& dist, std::vector<do
 
 	int *d_dist;
 	cudaMalloc(&d_dist, (size_t)n * n * sizeof(int));
-	
+
 	double *d_x, *d_y;
 	cudaMalloc(&d_x, n * sizeof(double));
 	cudaMalloc(&d_y, n * sizeof(double));
 
+	int gridSize = (n + BLOCKSIZE - 1) / BLOCKSIZE;
+
+	Dpair *d_pPartial;
+	cudaMalloc(&d_pPartial, n * sizeof(Dpair));
+
+	double *d_H;
+	cudaMalloc(&d_H, 3 * sizeof(double));
+
+	Cand *d_newBest_m;
+	cudaMalloc(&d_newBest_m, gridSize * sizeof(Cand));
+	std::vector<Cand> candidate(gridSize);
+
+	// cudaEvent_t for GPU kernel/transfer timings; chrono for CPU-side work
+	cudaEvent_t ev0, ev1;
+	if (timing) {
+		cudaEventCreate(&ev0);
+		cudaEventCreate(&ev1);
+	}
+
+	// synchronize ev1 and return elapsed ms since ev0
+	auto evMs = [&](cudaEvent_t s, cudaEvent_t t) -> float {
+		float ms = 0.f;
+		cudaEventSynchronize(t);
+		cudaEventElapsedTime(&ms, s, t);
+		return ms;
+	};
+
+	float h2d_init_ms    = 0.f;   // initial H2D: dist, x, y
+	float init_grad_ms   = 0.f;   // computeAllGradients_gpu
+	float d2h_init_ms    = 0.f;   // initial D2H: full partial array
+	float hessian_ms     = 0.f;   // hessian_gpu accumulated
+	float newmax_ms      = 0.f;   // newMax_gpu accumulated
+	float loop_xfer_ms   = 0.f;   // all H2D + D2H inside the main loop
+	float cpu_parders_ms = 0.f;   // CPU parDers (O(n) per iteration)
+	int   n_iters        = 0;
+
+	if (timing) cudaEventRecord(ev0);
 	cudaMemcpy(d_dist, dist.data(), (size_t)n * n * sizeof(int), cudaMemcpyHostToDevice);
 	cudaMemcpy(d_x, x.data(), n * sizeof(double), cudaMemcpyHostToDevice);
 	cudaMemcpy(d_y, y.data(), n * sizeof(double), cudaMemcpyHostToDevice);
-	
-	int gridSize = (n + BLOCKSIZE - 1) / BLOCKSIZE;
-	computeAllGradients_gpu<<<gridSize, BLOCKSIZE>>>(d_partial, n, d_dist, d_x, d_y, L);
+	if (timing) { cudaEventRecord(ev1); h2d_init_ms = evMs(ev0, ev1); }
 
+	if (timing) cudaEventRecord(ev0);
+	computeAllGradients_gpu<<<gridSize, BLOCKSIZE>>>(d_partial, n, d_dist, d_x, d_y, L);
+	if (timing) { cudaEventRecord(ev1); init_grad_ms = evMs(ev0, ev1); }
+
+	// D2H: full partial array needed to find initial best_m on CPU
+	if (timing) cudaEventRecord(ev0);
 	cudaMemcpy(partial.data(), d_partial, n * sizeof(Dpair), cudaMemcpyDeviceToHost);
+	if (timing) { cudaEventRecord(ev1); d2h_init_ms = evMs(ev0, ev1); }
 
 	for (int v = 0; v < n; ++v) {
 		const double dv = norm(partial[v]);
@@ -275,29 +317,22 @@ void kamadaKawaiGpu(const Graph& g, const std::vector<int>& dist, std::vector<do
 
 	int globalIt = G_IT_BASE + G_IT_FACTOR * n;
 
-	Dpair *d_pPartial;
-
-	cudaMalloc(&d_pPartial, n * sizeof(Dpair));
-
-	double *d_H;
-	cudaMalloc(&d_H, 3 * sizeof(double));
-
-	//Un candidato (massimo, indice) per ogni blocco
-	Cand *d_newBest_m;
-	cudaMalloc(&d_newBest_m, gridSize * sizeof(Cand));
-	std::vector<Cand> candidate(gridSize);
-
 	while (globalIt-- > 0 && delta_m >= TOL) {
+		++n_iters;
 
-		//Hessiana + parDer pPartial
+		// hessian_gpu: Hessian reduction + per-node pPartial
 		cudaMemset(d_H, 0, 3 * sizeof(double));
+		if (timing) cudaEventRecord(ev0);
 		hessian_gpu<<<gridSize, BLOCKSIZE>>>(d_H, d_dist, d_x, d_y, d_pPartial, best_m, n, L);
+		if (timing) { cudaEventRecord(ev1); hessian_ms += evMs(ev0, ev1); }
 
 		double H[3];
+		if (timing) cudaEventRecord(ev0);
 		cudaMemcpy(H, d_H, 3 * sizeof(double), cudaMemcpyDeviceToHost);
-		const double dxx = H[0], dxy = H[1], dyx = H[1], dyy = H[2];
+		if (timing) { cudaEventRecord(ev1); loop_xfer_ms += evMs(ev0, ev1); }
 
 		//Resolve the Newton's system (with Cramer rule)
+		const double dxx = H[0], dxy = H[1], dyx = H[1], dyy = H[2];
 		const double dE_dx = partial[best_m].x;
 		const double dE_dy = partial[best_m].y;
 		const double denom1 = dxx * dyy - dxy * dyx;
@@ -308,18 +343,34 @@ void kamadaKawaiGpu(const Graph& g, const std::vector<int>& dist, std::vector<do
 		//Move best_m
 		x[best_m] += delta_x;
 		y[best_m] += delta_y;
+
+		if (timing) cudaEventRecord(ev0);
 		cudaMemcpy(d_x + best_m, &x[best_m], sizeof(double), cudaMemcpyHostToDevice);
 		cudaMemcpy(d_y + best_m, &y[best_m], sizeof(double), cudaMemcpyHostToDevice);
+		if (timing) { cudaEventRecord(ev1); loop_xfer_ms += evMs(ev0, ev1); }
 
-		//Calculate the gradient
+		// CPU parDers for best_m (O(n) work — potential bottleneck)
+		auto t_cpu = std::chrono::steady_clock::now();
 		partial[best_m] = parDers(best_m, n, x.data(), y.data(), dist.data(), L);
 		delta_m = norm(partial[best_m]);
+		if (timing) cpu_parders_ms += std::chrono::duration<float, std::milli>(
+			std::chrono::steady_clock::now() - t_cpu).count();
+
+		if (timing) cudaEventRecord(ev0);
 		cudaMemcpy(d_partial + best_m, &partial[best_m], sizeof(Dpair), cudaMemcpyHostToDevice);
+		if (timing) { cudaEventRecord(ev1); loop_xfer_ms += evMs(ev0, ev1); }
 
 		const int old_p = best_m;
 
+		// newMax_gpu: update gradients + find new maximum
+		if (timing) cudaEventRecord(ev0);
 		newMax_gpu<<<gridSize, BLOCKSIZE>>>(d_partial, d_newBest_m, old_p, d_pPartial, d_x, d_y, d_dist, L, n);
+		if (timing) { cudaEventRecord(ev1); newmax_ms += evMs(ev0, ev1); }
+
+		// D2H: per-block candidate maximums
+		if (timing) cudaEventRecord(ev0);
 		cudaMemcpy(candidate.data(), d_newBest_m, gridSize * sizeof(Cand), cudaMemcpyDeviceToHost);
+		if (timing) { cudaEventRecord(ev1); loop_xfer_ms += evMs(ev0, ev1); }
 
 		for(Cand c : candidate){
 			if(c.val > delta_m){
@@ -329,7 +380,33 @@ void kamadaKawaiGpu(const Graph& g, const std::vector<int>& dist, std::vector<do
 		}
 
 		cudaMemcpy(&partial[best_m], d_partial + best_m, sizeof(Dpair), cudaMemcpyDeviceToHost);
+	}
 
+	if (timing) {
+		const float total_kernel   = init_grad_ms + hessian_ms + newmax_ms;
+		const float total_transfer = h2d_init_ms + d2h_init_ms + loop_xfer_ms;
+		const float avg = (n_iters > 0) ? (float)n_iters : 1.f;
+
+		fprintf(stderr, "\n=== KK GPU Timing Breakdown (n=%d, iters=%d) ===\n", n, n_iters);
+		fprintf(stderr, "  [Init] H2D dist+x+y:              %8.2f ms\n",   h2d_init_ms);
+		fprintf(stderr, "  [Init] computeAllGradients_gpu:   %8.2f ms\n",   init_grad_ms);
+		fprintf(stderr, "  [Init] D2H partial array:         %8.2f ms\n",   d2h_init_ms);
+		fprintf(stderr, "  [Loop] hessian_gpu:               %8.2f ms total  (%6.3f ms/iter)\n",
+			hessian_ms, hessian_ms / avg);
+		fprintf(stderr, "  [Loop] newMax_gpu:                %8.2f ms total  (%6.3f ms/iter)\n",
+			newmax_ms, newmax_ms / avg);
+		fprintf(stderr, "  [Loop] H2D + D2H transfers:       %8.2f ms total  (%6.3f ms/iter)\n",
+			loop_xfer_ms, loop_xfer_ms / avg);
+		fprintf(stderr, "  [Loop] CPU parDers (Newton):      %8.2f ms total  (%6.3f ms/iter)\n",
+			cpu_parders_ms, cpu_parders_ms / avg);
+		fprintf(stderr, "  ---\n");
+		fprintf(stderr, "  Total GPU kernel time:            %8.2f ms\n", total_kernel);
+		fprintf(stderr, "  Total H2D+D2H time:               %8.2f ms\n", total_transfer);
+		fprintf(stderr, "  Total CPU compute (loop only):    %8.2f ms\n", cpu_parders_ms);
+		fprintf(stderr, "================================================\n\n");
+
+		cudaEventDestroy(ev0);
+		cudaEventDestroy(ev1);
 	}
 
 	cudaFree(d_x);
