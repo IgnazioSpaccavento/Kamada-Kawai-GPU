@@ -164,7 +164,7 @@ int main(int argc, char** argv) {
 	std::vector<double> x, y;
 	t0 = Clock::now();
 	if (backend == "gpu") {
-		kamadaKawaiGpu(g, dist, x, y);
+		kamadaKawaiGpu(g, dist, x, y, timing);
 	} else {
 		kamadaKawai(g, dist, x, y);
 	}
