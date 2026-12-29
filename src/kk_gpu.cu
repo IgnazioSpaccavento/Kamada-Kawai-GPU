@@ -6,7 +6,7 @@
 #include <cstdio>
 #include <random>
 
-#define BLOCKSIZE 32
+#define BLOCKSIZE 256
 
 // ===========================================================================
 //              STUDENT TASK — GPU Kamada-Kawai (phase 2)
