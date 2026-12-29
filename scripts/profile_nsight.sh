@@ -20,7 +20,7 @@ OUTDIR="/content"              # cambia in . se sei fuori Colab
 case "$DATASET" in
   small)  GFA="data/covid.gfa"  ;;
   medium) GFA="data/yeast.gfa"  ;;
-  large)  GFA="data/mhc.gfa"    ;;
+  large)  GFA="data/g10000.gfa"    ;;
   *)      GFA="$DATASET"        ;;   # path diretto
 esac
 
